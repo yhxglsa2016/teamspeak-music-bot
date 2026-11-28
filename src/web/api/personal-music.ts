@@ -185,7 +185,9 @@ export function createPersonalMusicRouter(
     try {
       const { status, cookie } = await provider.pollQrLogin(key);
       if (status === "confirmed" && cookie) {
+        const previous = database.getUserMusicCookie(req.user!.id, platform);
         database.setUserMusicCookie(req.user!.id, platform, cookie);
+        if (previous && previous !== cookie) provider.clearAccountLyrics?.(previous);
         logger.info({ userId: req.user!.id, platform }, "Personal music account linked");
       }
       res.json({ status });
@@ -201,8 +203,10 @@ export function createPersonalMusicRouter(
     // Only the member's OWN login is removed. An admin-assigned account lives
     // in a different table and must stay put — otherwise a member could revoke
     // (or accidentally destroy) what the admin handed them.
+    const previous = database.getUserMusicCookie(userId, platform);
     const removed = database.deleteUserMusicCookie(userId, platform);
     if (removed) {
+      if (previous) providerFor(platform)?.clearAccountLyrics?.(previous);
       logger.info({ userId, platform }, "Personal music account unlinked");
     }
     const remaining = describeAccount(userId, platform);
