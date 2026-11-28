@@ -261,6 +261,7 @@ export interface MusicProvider {
    * the shared login (see web/api/provider-scope.ts).
    */
   withCookie?(cookie: string): MusicProvider;
+  clearAccountLyrics?(cookie: string): void;
   getPersonalFm?(): Promise<Song[]>;
   getDailyRecommendSongs?(): Promise<Song[]>;
   getUserPlaylists?(): Promise<Playlist[]>;

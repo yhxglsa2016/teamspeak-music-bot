@@ -23,6 +23,7 @@ function mount(opts: {
     pollQrLogin: vi.fn(async () => ({ status: "waiting" })),
     withCookie: vi.fn(() => personalView),
     setCookie: vi.fn(),
+    clearAccountLyrics: vi.fn(),
   };
   const app = express();
   app.use(express.json());
@@ -103,10 +104,11 @@ describe("personal music account router (#164)", () => {
   });
 
   it("unlinks", async () => {
-    const { app, db } = mount();
+    const { app, db, provider } = mount();
     db.setUserMusicCookie("u1", "netease", "MUSIC_U=alice");
     expect((await request(app).delete("/api/me/music/netease")).status).toBe(200);
     expect(db.getUserMusicCookie("u1", "netease")).toBeNull();
+    expect(provider.clearAccountLyrics).toHaveBeenCalledWith("MUSIC_U=alice");
   });
 
   // 404 for a platform this build does not expose — keeps the param route from

@@ -187,6 +187,9 @@ export function createMusicAccountsRouter(
       res.status(409).json({ error: "capacity_below_existing_grants" });
       return;
     }
+    if (cookie !== undefined && cookie.trim() !== account.cookie) {
+      providers[account.platform]?.clearAccountLyrics?.(account.cookie);
+    }
     logger.info(
       { accountId: account.id, enabled: enabled ?? account.enabled },
       "Music account updated",
@@ -203,6 +206,7 @@ export function createMusicAccountsRouter(
     // FK ON DELETE CASCADE removes the grants with it, so no member is left
     // pointing at a deleted row. `changes` on the parent is what we report.
     const deleted = database.deleteMusicAccount(account.id);
+    if (deleted) providers[account.platform]?.clearAccountLyrics?.(account.cookie);
     logger.info(
       { accountId: account.id, platform: account.platform, deleted },
       "Music account removed",

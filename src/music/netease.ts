@@ -1,4 +1,6 @@
 import { normalizeCookie } from "./cookie-normalize.js";
+import { createHash } from "node:crypto";
+import { readFlacLyrics } from "./flac-lyrics.js";
 import axios, { type AxiosInstance } from "axios";
 import { RISK_CONTROL_CODE, RiskControlError, SongUrlUnavailable } from "./provider.js";
 import type { PlayFailure } from "./provider.js";
@@ -239,6 +241,26 @@ interface NeteasePlaylistSummary {
   trackIds?: { id: string | number }[] | null;
 }
 
+const LYRIC_TTL = 24 * 60 * 60 * 1000;
+const cloudLyrics = new Map<string, { lines: LyricLine[]; expires: number }>();
+let lyricCacheRevision = 0;
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of cloudLyrics) {
+    if (entry.expires <= now) cloudLyrics.delete(key);
+  }
+}, 5 * 60 * 1000).unref();
+
+function lyricAccountKey(baseUrl: string, cookie: string): string {
+  return createHash("sha256").update(baseUrl).update("\0").update(cookie).digest("hex") + ":";
+}
+
+function cacheLyrics(key: string, lines: LyricLine[]): void {
+  cloudLyrics.delete(key);
+  cloudLyrics.set(key, { lines, expires: Date.now() + LYRIC_TTL });
+  if (cloudLyrics.size > 500) cloudLyrics.delete(cloudLyrics.keys().next().value!);
+}
+
 export class NeteaseProvider implements MusicProvider {
   readonly platform = "netease" as const;
   private api: AxiosInstance;
@@ -325,15 +347,19 @@ export class NeteaseProvider implements MusicProvider {
   }
 
   async getSongUrl(songId: string, quality?: string, options?: SongUrlRequestOptions): Promise<SongUrlResult | null> {
-    const level = quality ?? this.quality;
+    return this.resolveSongUrl(songId, quality ?? this.quality, this.cookie, options);
+  }
+
+  private async resolveSongUrl(songId: string, level: string, cookie: string, options?: SongUrlRequestOptions, signal?: AbortSignal): Promise<SongUrlResult> {
     let res;
     try {
       res = await this.api.get("/song/url/v1", {
         params: {
-          id: songId, level, ua: getPlaybackUserAgent(this.cookie), ...this.cookieParams,
+          id: songId, level, ua: getPlaybackUserAgent(cookie), ...(cookie && { cookie }),
           // The embedded sidecar caches successful responses for two minutes.
           ...(options?.refresh && { timestamp: Date.now() }),
         },
+        signal,
       });
     } catch (err) {
       // -460 arrives as HTTP 400, and left as-is it looks like "this track is
@@ -465,13 +491,42 @@ export class NeteaseProvider implements MusicProvider {
   }
 
   async getLyrics(songId: string): Promise<LyricLine[]> {
+    const cookie = this.cookie;
+    const revision = lyricCacheRevision;
     const res = await this.api.get("/lyric", {
       params: { id: songId, ...this.cookieParams },
     });
-    return parseLyrics(
-      res.data?.lrc?.lyric ?? "",
-      res.data?.tlyric?.lyric
-    );
+    const raw = res.data?.lrc?.lyric ?? "";
+    const lines = parseLyrics(raw, res.data?.tlyric?.lyric);
+    const placeholder = /^(?:暂无歌词|歌词未收录|未收录歌词|未收录)$/;
+    const missing = !raw.trim() || placeholder.test(raw.trim()) ||
+      (lines.length > 0 && lines.every(line => placeholder.test(line.text))) ||
+      (res.data?.uncollected === true && lines.length === 0);
+    if (!missing || !cookie || (res.data?.code != null && res.data.code !== 200)) return lines;
+
+    const key = lyricAccountKey(this.baseUrl, cookie) + songId;
+    const cached = cloudLyrics.get(key);
+    if (cached && cached.expires > Date.now()) {
+      cacheLyrics(key, cached.lines);
+      return cached.lines;
+    }
+    try {
+      const signal = AbortSignal.timeout(5000);
+      const detail = await this.api.get("/song/detail", { params: { ids: songId, cookie }, signal });
+      const song = detail.data?.songs?.find((item: { id: number | string }) => String(item.id) === songId);
+      if (!song?.pc?.privateCloud) return lines;
+      // Playback may fall back to the shared login. Private file reads stay on this account.
+      const stream = await this.resolveSongUrl(songId, this.quality, cookie, undefined, signal);
+      const embedded = parseLyrics(await readFlacLyrics(stream.url, signal));
+      if (embedded.length) {
+        // An unlink during this request must not repopulate the cleared cache.
+        if (revision === lyricCacheRevision) cacheLyrics(key, embedded);
+        return embedded;
+      }
+    } catch {
+      // A cloud file or its tags may be unavailable. Leave failures retryable.
+    }
+    return lines;
   }
 
   async getQrCode(): Promise<QrCodeResult> {
@@ -493,7 +548,7 @@ export class NeteaseProvider implements MusicProvider {
     key: string
   ): Promise<"waiting" | "scanned" | "confirmed" | "expired"> {
     const { status, cookie } = await this.pollQrLogin(key);
-    if (cookie) this.cookie = cookie;
+    if (cookie) this.setCookie(cookie);
     return status;
   }
 
@@ -545,7 +600,7 @@ export class NeteaseProvider implements MusicProvider {
       params: { phone, captcha: code },
     });
     if (res.data?.cookie) {
-      this.cookie = res.data.cookie;
+      this.setCookie(res.data.cookie);
     }
     return res.data?.code === 200;
   }
@@ -553,7 +608,17 @@ export class NeteaseProvider implements MusicProvider {
   setCookie(cookie: string): void {
     // Normalised so a pasted `Set-Cookie` line cannot put Max-Age/Expires/Path
     // into the query string — that is what made the sidecar answer 400.
-    this.cookie = normalizeCookie(cookie);
+    const normalized = normalizeCookie(cookie);
+    if (this.cookie && this.cookie !== normalized) this.clearAccountLyrics(this.cookie);
+    this.cookie = normalized;
+  }
+
+  clearAccountLyrics(cookie: string): void {
+    const prefix = lyricAccountKey(this.baseUrl, normalizeCookie(cookie));
+    lyricCacheRevision++;
+    for (const key of cloudLyrics.keys()) {
+      if (key.startsWith(prefix)) cloudLyrics.delete(key);
+    }
   }
 
   getCookie(): string {
