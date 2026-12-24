@@ -369,10 +369,20 @@ export function createBotRouter(
       res.status(404).json({ error: "Bot config not found" });
       return;
     }
-    // Never expose the TS identity / API key to the client; the edit form only
-    // consumes channel/server passwords.
-    const { ts6ApiKey: _ts6ApiKey, identity: _identity, ...safe } = saved as unknown as Record<string, unknown>;
-    res.json(safe);
+    // The database reads the entire row. Only expose public connection fields.
+    res.json({
+      id: saved.id,
+      name: saved.name,
+      serverAddress: saved.serverAddress,
+      serverPort: saved.serverPort,
+      nickname: saved.nickname,
+      defaultChannel: saved.defaultChannel,
+      channelId: saved.channelId,
+      autoStart: saved.autoStart,
+      serverProtocol: saved.serverProtocol,
+      hasServerPassword: !!saved.serverPassword,
+      hasChannelPassword: !!saved.channelPassword,
+    });
   });
 
   router.get("/:id/avatar", requirePermission("bot.manage"), requireBotAccess("id"), (req, res) => {

@@ -128,7 +128,7 @@ interface BotStatus {
 | DELETE | `/api/bot/:id` | `bot.manage` + 机器人访问 | 删除机器人 |
 | POST | `/api/bot/:id/start` | `bot.manage` + 机器人访问 | 连接服务器 |
 | POST | `/api/bot/:id/stop` | `bot.manage` + 机器人访问 | 断开连接 |
-| GET | `/api/bot/:id/config` | `bot.manage` + 机器人访问 | 保存的连接配置(不含 identity/TS6 key) |
+| GET | `/api/bot/:id/config` | `bot.manage` + 机器人访问 | 连接配置和密码设置状态，隐藏所有连接凭据 |
 | GET / PUT / DELETE | `/api/bot/:id/avatar` | `bot.manage` + 机器人访问 | 自定义头像 |
 
 ### 房间播放工具
@@ -179,9 +179,23 @@ interface BotStatus {
 // 201 返回 BotStatus
 ```
 
+### GET /api/bot/:id/config
+
+即使是管理员也只能读取以下字段。`hasServerPassword` 和 `hasChannelPassword` 分别表示是否已设置服务器密码和频道密码。响应不含 `serverPassword`、`channelPassword`、`identity` 或 `ts6ApiKey`。
+
+```json
+{
+  "id": "…", "name": "客厅bot", "serverAddress": "ts.example.com", "serverPort": 9987,
+  "nickname": "♪ 音乐机器人", "defaultChannel": "音乐频道", "channelId": "",
+  "autoStart": true, "serverProtocol": "", "hasServerPassword": true, "hasChannelPassword": false
+}
+```
+
 ### PUT /api/bot/:id
 
-请求体字段同上(全部可选),返回 `{ "success": true }`。连接相关修改需重启机器人(`stop` 后 `start`)生效。
+可按需提交创建机器人时的连接字段和名称，不接受 `autoStart` 或上述两个状态标记作为更新项。成功返回 `{ "success": true }`。连接相关修改需重启机器人（`stop` 后 `start`）生效。
+
+`serverPassword` 和 `channelPassword` 分别处理。省略字段保留原密码，传非空字符串设置或替换，传空字符串 `""` 清除。例如 `{ "nickname": "新昵称", "channelPassword": "" }` 只修改昵称并清除频道密码，保留服务器密码。客户端请勿将 GET 响应中缺失的密码字段补成空字符串。
 
 ### POST /api/bot/settings(部分合并,未传的字段不变)
 

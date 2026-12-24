@@ -151,50 +151,66 @@
       </div>
 
       <!-- Edit Bot Modal -->
-      <div v-if="editingBot" class="edit-modal-overlay" @click.self="editingBot = null">
+      <div v-if="editor" class="edit-modal-overlay" @click.self="editor = null">
         <div class="edit-modal">
           <h3 class="modal-title">编辑机器人</h3>
-          <div class="form-group">
-            <label>名称</label>
-            <input v-model="editForm.name" class="input" />
-          </div>
-          <div class="form-group">
-            <label>服务器地址</label>
-            <input v-model="editForm.serverAddress" class="input" placeholder="ts.example.com" />
-          </div>
-          <div class="form-row">
-            <div class="form-group" style="flex:1">
-              <label>端口</label>
-              <input v-model.number="editForm.serverPort" type="number" class="input" />
+          <p v-if="editor.error" role="alert">{{ editor.error }}</p>
+          <p v-else-if="!editor.loaded">正在加载配置…</p>
+          <fieldset v-if="editor.loaded" class="bot-edit-fields" :disabled="editor.saving">
+            <div class="form-group">
+              <label>名称</label>
+              <input v-model="editor.form.name" class="input" />
             </div>
-            <div class="form-group" style="flex:2">
-              <label>昵称</label>
-              <input v-model="editForm.nickname" class="input" />
+            <div class="form-group">
+              <label>服务器地址</label>
+              <input v-model="editor.form.serverAddress" class="input" placeholder="ts.example.com" />
             </div>
-          </div>
-          <div class="form-group">
-            <label>默认频道名称（可选）</label>
-            <input v-model="editForm.defaultChannel" :disabled="!!editForm.channelId" class="input" :class="{ disabled: !!editForm.channelId }" placeholder="音乐频道" />
-          </div>
-          <div class="form-group">
-            <label>默认频道ID（可选）</label>
-            <input v-model="editForm.channelId" :disabled="!!editForm.defaultChannel" class="input" :class="{ disabled: !!editForm.defaultChannel }" placeholder="如 12" />
-          </div>
-          <div class="form-group">
-            <label>频道密码（可选）</label>
-            <input v-model="editForm.channelPassword" class="input" type="password" />
-          </div>
-          <div class="form-group">
-            <label>服务器密码（可选）</label>
-            <input v-model="editForm.serverPassword" class="input" type="password" placeholder="服务器有密码时填写" />
-          </div>
-          <div class="form-group">
-            <label>自定义头像</label>
-            <CustomAvatarRow :bot-id="editingBot" />
-          </div>
+            <div class="form-row">
+              <div class="form-group" style="flex:1">
+                <label>端口</label>
+                <input v-model.number="editor.form.serverPort" type="number" class="input" />
+              </div>
+              <div class="form-group" style="flex:2">
+                <label>昵称</label>
+                <input v-model="editor.form.nickname" class="input" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label>默认频道名称（可选）</label>
+              <input v-model="editor.form.defaultChannel" :disabled="!!editor.form.channelId" class="input" :class="{ disabled: !!editor.form.channelId }" placeholder="音乐频道" />
+            </div>
+            <div class="form-group">
+              <label>默认频道ID（可选）</label>
+              <input v-model="editor.form.channelId" :disabled="!!editor.form.defaultChannel" class="input" :class="{ disabled: !!editor.form.defaultChannel }" placeholder="如 12" />
+            </div>
+            <div v-for="(field, key) in editor.passwords" :key="key" class="form-group">
+              <div class="password-heading">
+                <label :for="key">
+                  {{ field.label }}
+                  <span class="spotify-secret-hint" :class="{ set: field.configured }">
+                    {{ field.configured ? '已设置' : '未设置' }}
+                  </span>
+                </label>
+                <label v-if="field.configured">
+                  <input v-model="field.clear" type="checkbox" @change="field.value = ''" />
+                  清除{{ field.label }}
+                </label>
+              </div>
+              <input
+                :id="key" v-model="field.value" class="input" type="password" autocomplete="new-password"
+                :disabled="field.clear" :placeholder="field.clear ? '保存后清除' : '留空保留，输入新密码替换'"
+              />
+            </div>
+            <div class="form-group">
+              <label>自定义头像</label>
+              <CustomAvatarRow :bot-id="editor.id" />
+            </div>
+          </fieldset>
           <div class="modal-actions">
-            <button class="btn-secondary" @click="editingBot = null">取消</button>
-            <button class="btn-primary" @click="saveEditBot">保存（需重启机器人生效）</button>
+            <button class="btn-secondary" @click="editor = null">取消</button>
+            <button class="btn-primary" :disabled="!editor.loaded || editor.saving" @click="saveEditBot">
+              保存（需重启机器人生效）
+            </button>
           </div>
         </div>
       </div>
@@ -1429,6 +1445,7 @@ import TemporaryDjEditor from '../components/TemporaryDjEditor.vue';
 import QRCode from 'qrcode';
 import { usePlayerStore } from '../stores/player.js';
 import { useSession } from '../composables/useSession.js';
+import { useBotEditor } from '../composables/useBotEditor.js';
 import { ACCENT_PRESETS, DEFAULT_ACCENT, accentTokens, readGuestAccent } from '../styles/accent.js';
 import {
   buildSpotifyPayload,
@@ -1468,18 +1485,7 @@ const newBotChannelId = ref('');
 const newBotServerPassword = ref('');
 const newBotAvatar = ref<string | null>(null);
 
-// Edit bot
-const editingBot = ref<string | null>(null);
-const editForm = reactive({
-  name: '',
-  serverAddress: '',
-  serverPort: 9987,
-  nickname: '',
-  defaultChannel: '',
-  channelId: '',
-  channelPassword: '',
-  serverPassword: '',
-});
+const { editor, openEditBot, saveEditBot } = useBotEditor(() => store.fetchBots());
 
 const neteaseCookie = ref('');
 const qqCookie = ref('');
@@ -1947,42 +1953,6 @@ async function deleteBot(botId: string, botName: string) {
       store.activeBotId = null;
     }
     store.removeBotStatus(botId);
-    await store.fetchBots();
-  } catch {
-    // Ignore
-  }
-}
-
-async function openEditBot(bot: any) {
-  editingBot.value = bot.id;
-  editForm.name = bot.name;
-  // Fetch saved config to fill all fields
-  try {
-    const res = await axios.get(`/api/bot/${bot.id}/config`);
-    editForm.serverAddress = res.data.serverAddress ?? '';
-    editForm.serverPort = res.data.serverPort ?? 9987;
-    editForm.nickname = res.data.nickname ?? '';
-    editForm.defaultChannel = res.data.defaultChannel ?? '';
-    editForm.channelId = res.data.channelId ?? '';
-    editForm.channelPassword = res.data.channelPassword ?? '';
-    editForm.serverPassword = res.data.serverPassword ?? '';
-  } catch {
-    // Config not found — use defaults
-    editForm.serverAddress = '';
-    editForm.serverPort = 9987;
-    editForm.nickname = bot.name;
-    editForm.defaultChannel = '';
-    editForm.channelId = '';
-    editForm.channelPassword = '';
-    editForm.serverPassword = '';
-  }
-}
-
-async function saveEditBot() {
-  if (!editingBot.value) return;
-  try {
-    await axios.put(`/api/bot/${editingBot.value}`, editForm);
-    editingBot.value = null;
     await store.fetchBots();
   } catch {
     // Ignore
@@ -3564,6 +3534,21 @@ onUnmounted(() => {
     margin-bottom: 4px;
     opacity: 0.7;
   }
+}
+
+.bot-edit-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  .input { width: 100%; min-width: 0; box-sizing: border-box; }
+}
+
+.password-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
 }
 
 .edit-modal-overlay {

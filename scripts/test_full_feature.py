@@ -138,6 +138,17 @@ def skip(name: str, reason: str):
 # ----------------------------- test groups ----------------------------------
 
 
+def assert_public_bot_config(bot_id: str):
+    status, config = api(f"/api/bot/{bot_id}/config")
+    assert status == 200
+    assert config["id"] == bot_id
+    assert "serverAddress" in config and "nickname" in config
+    for key in ("identity", "ts6ApiKey", "serverPassword", "channelPassword"):
+        assert key not in config, f"unexpected credential field: {key}"
+    for key in ("hasServerPassword", "hasChannelPassword"):
+        assert isinstance(config.get(key), bool), f"missing password flag: {key}"
+
+
 def group_infrastructure(bot_id: str):
     print("\n== infrastructure ==")
 
@@ -154,14 +165,7 @@ def group_infrastructure(bot_id: str):
         assert any(b["id"] == bot_id for b in d["bots"])
     run("GET /api/bot/ lists target bot", t_list_bots)
 
-    def t_bot_config():
-        s, d = api(f"/api/bot/{bot_id}/config")
-        assert s == 200
-        assert d["id"] == bot_id
-        assert "identity" in d
-        assert "serverAddress" in d and "nickname" in d
-        assert "serverPassword" in d, "serverPassword field missing"
-    run("GET /api/bot/:id/config returns all fields", t_bot_config)
+    run("GET /api/bot/:id/config hides credentials", lambda: assert_public_bot_config(bot_id))
 
     def t_404_on_unknown_bot():
         s, _ = api("/api/bot/does-not-exist/config")
@@ -282,19 +286,14 @@ def group_lifecycle(bot_id: str):
         assert wait_connected(bot_id, True)
     run("start completes well under 15s deadline", t_start_completes_quickly)
 
-    def t_identity_persists():
+    def t_private_config_after_restart():
         assert_started(bot_id)
-        _, cfg1 = api(f"/api/bot/{bot_id}/config")
-        id1 = cfg1["identity"]
-        assert id1, "identity empty after first start"
+        assert_public_bot_config(bot_id)
         assert stop_and_wait(bot_id)
         time.sleep(ANTIFLOOD_BREATHER)
         assert_started(bot_id)
-        _, cfg2 = api(f"/api/bot/{bot_id}/config")
-        assert cfg2["identity"] == id1, (
-            f"identity changed across restart: {id1} \u2192 {cfg2['identity']}"
-        )
-    run("identity preserved across stop/start", t_identity_persists)
+        assert_public_bot_config(bot_id)
+    run("credentials stay private across stop/start", t_private_config_after_restart)
 
 
 def group_playback(bot_id: str):
