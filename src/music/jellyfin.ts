@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import axios, { type AxiosError, type AxiosInstance } from "axios";
-import type { JellyfinConfig } from "../data/config.js";
+import { jellyfinTarget, normalizeJellyfinConfig, type JellyfinConfig } from "../data/config.js";
 import type { Logger } from "../logger.js";
 import type {
   MusicProvider,
@@ -174,6 +174,7 @@ export function describeJellyfinError(err: unknown): string {
   if (code === "ECONNREFUSED") return "无法连接 Jellyfin 服务器 (connection refused)";
   if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "无法解析服务器地址 (DNS lookup failed)";
   if (code === "ETIMEDOUT" || code === "ECONNABORTED") return "连接 Jellyfin 超时 (timeout)";
+  if (axios.isAxiosError(err)) return "Jellyfin 连接失败，请检查服务器地址和认证信息";
   return (err as Error)?.message ?? String(err);
 }
 
@@ -191,19 +192,16 @@ export interface JellyfinPlaybackReporter {
 }
 
 interface PersistedAuth {
+  target?: string;
   accessToken?: string;
   userId?: string;
   deviceId?: string;
 }
 
-function emptyConfig(): JellyfinConfig {
-  return { serverUrl: "", authMode: "userpass", username: "", password: "", apiKey: "", userId: "" };
-}
-
 export class JellyfinProvider implements MusicProvider {
   readonly platform = "jellyfin" as const;
   private api: AxiosInstance;
-  private cfg: JellyfinConfig = emptyConfig();
+  private cfg = normalizeJellyfinConfig({});
   private token = "";
   private userId = "";
   private deviceId = "";
@@ -213,7 +211,8 @@ export class JellyfinProvider implements MusicProvider {
   private logger: Logger | null = null;
 
   constructor(logger?: Logger) {
-    this.api = axios.create({ timeout: 10000 });
+    // A redirect can forward the login body or X-Emby-Token outside the configured base.
+    this.api = axios.create({ timeout: 10000, maxRedirects: 0 });
     this.logger = logger ?? null;
   }
 
@@ -223,19 +222,20 @@ export class JellyfinProvider implements MusicProvider {
    * request re-authenticates; the stable deviceId survives reconfiguration.
    */
   configure(cfg: JellyfinConfig): void {
-    const prev = this.cfg;
-    this.cfg = { ...cfg, serverUrl: (cfg.serverUrl ?? "").trim().replace(/\/+$/, "") };
-    const credsChanged =
-      prev.serverUrl !== this.cfg.serverUrl ||
-      prev.authMode !== this.cfg.authMode ||
-      prev.username !== this.cfg.username ||
-      prev.password !== this.cfg.password ||
-      prev.apiKey !== this.cfg.apiKey ||
-      prev.userId !== this.cfg.userId;
-    if (credsChanged) {
-      this.token = "";
-      this.userId = "";
-    }
+    const next = normalizeJellyfinConfig(cfg);
+    if (this.cfg.serverUrl === next.serverUrl && this.cfg.authMode === next.authMode &&
+        this.cfg.username === next.username && this.cfg.userId === next.userId &&
+        this.cfg.password === next.password && this.cfg.apiKey === next.apiKey) return;
+    // Object identity distinguishes even A → B → A while a login is pending.
+    this.cfg = next;
+    this.loginPromise = null;
+    this.token = "";
+    this.userId = "";
+    this.persistState();
+  }
+
+  private assertCurrent(cfg: JellyfinConfig): void {
+    if (cfg !== this.cfg) throw new Error("Jellyfin 连接已更改，请重试");
   }
 
   isConfigured(): boolean {
@@ -285,15 +285,17 @@ export class JellyfinProvider implements MusicProvider {
   }
 
   private async login(): Promise<void> {
+    const cfg = this.cfg;
     this.ensureDeviceId();
     const res = await this.api.post(
-      `${this.cfg.serverUrl}/Users/AuthenticateByName`,
-      { Username: this.cfg.username, Pw: this.cfg.password },
+      `${cfg.serverUrl}/Users/AuthenticateByName`,
+      { Username: cfg.username, Pw: cfg.password },
       { headers: { Authorization: this.authHeader() } },
     );
+    this.assertCurrent(cfg);
     const token = res.data?.AccessToken as string | undefined;
     const userId = res.data?.User?.Id as string | undefined;
-    if (!token || !userId) {
+    if (typeof token !== "string" || !token || typeof userId !== "string" || !userId) {
       throw new Error("Jellyfin 登录响应缺少 AccessToken/User.Id");
     }
     this.token = token;
@@ -316,12 +318,13 @@ export class JellyfinProvider implements MusicProvider {
       return;
     }
     if (this.token && this.userId) return;
-    if (!this.cfg.username) {
+    if (!this.cfg.username || !this.cfg.password) {
       throw new Error("Jellyfin 未配置用户名/密码 (username not configured)");
     }
     if (!this.loginPromise) {
+      const cfg = this.cfg;
       this.loginPromise = this.login().finally(() => {
-        this.loginPromise = null;
+        if (cfg === this.cfg) this.loginPromise = null;
       });
     }
     return this.loginPromise;
@@ -333,26 +336,32 @@ export class JellyfinProvider implements MusicProvider {
     path: string,
     opts: { params?: Record<string, unknown>; data?: unknown; retried?: boolean } = {},
   ): Promise<T> {
+    const cfg = this.cfg;
     await this.ensureAuth();
-    // Callers snapshot `userId: this.userId` while building params, which is
-    // still empty before the first login. ensureAuth() has populated it by
-    // now, so backfill the stale-empty snapshot instead of sending userId="".
+    this.assertCurrent(cfg);
+    // A first login or 401 retry can change the user ID after params were built.
     const params = opts.params ? { ...opts.params } : undefined;
-    if (params && "userId" in params && !params.userId) params.userId = this.userId;
+    if (params && "userId" in params) params.userId = this.userId;
+    const token = this.token;
     try {
       const res = await this.api.request<T>({
         method,
-        url: this.cfg.serverUrl + path,
+        url: cfg.serverUrl + path,
         params,
         data: opts.data,
-        headers: { "X-Emby-Token": this.token },
+        headers: { "X-Emby-Token": token },
       });
+      this.assertCurrent(cfg);
       return res.data;
     } catch (err) {
+      this.assertCurrent(cfg);
       const status = (err as AxiosError).response?.status;
-      if (status === 401 && this.cfg.authMode === "userpass" && !opts.retried) {
-        this.token = "";
-        this.userId = "";
+      if (status === 401 && cfg.authMode === "userpass" && !opts.retried) {
+        if (this.token === token) {
+          this.token = "";
+          this.userId = "";
+          this.persistState();
+        }
         return this.request(method, path, { ...opts, retried: true });
       }
       throw err;
@@ -396,7 +405,9 @@ export class JellyfinProvider implements MusicProvider {
   }
 
   async getSongUrl(songId: string, quality?: string): Promise<SongUrlResult | null> {
+    const cfg = this.cfg;
     await this.ensureAuth();
+    this.assertCurrent(cfg);
     const level = quality ?? this.quality;
     const tier = JELLYFIN_QUALITY_LEVELS.find((l) => l.value === level);
     if (!tier || tier.value === "direct") {
@@ -496,10 +507,17 @@ export class JellyfinProvider implements MusicProvider {
   setCookie(cookie: string): void {
     try {
       const parsed = JSON.parse(cookie) as PersistedAuth;
-      if (parsed && typeof parsed === "object") {
-        if (typeof parsed.accessToken === "string") this.token = parsed.accessToken;
-        if (typeof parsed.userId === "string") this.userId = parsed.userId;
-        if (typeof parsed.deviceId === "string") this.deviceId = parsed.deviceId;
+      if (typeof parsed?.deviceId === "string") this.deviceId = parsed.deviceId;
+      // Pre-binding cookies may even contain a copied API key. Only the
+      // device ID is portable, never a token or a server-issued user ID.
+      if (this.cfg.authMode === "userpass" && this.cfg.password &&
+          parsed?.target === jellyfinTarget(this.cfg) &&
+          typeof parsed.accessToken === "string" && parsed.accessToken &&
+          typeof parsed.userId === "string" && parsed.userId) {
+        this.token = parsed.accessToken;
+        this.userId = parsed.userId;
+      } else if (parsed?.accessToken || parsed?.userId) {
+        this.persistState();
       }
     } catch {
       // Not the JSON blob we persist — ignore rather than corrupt auth state.
@@ -507,9 +525,11 @@ export class JellyfinProvider implements MusicProvider {
   }
 
   getCookie(): string {
+    const cacheLogin = this.cfg.authMode === "userpass" && !!this.token;
     return JSON.stringify({
-      accessToken: this.token,
-      userId: this.userId,
+      target: cacheLogin ? jellyfinTarget(this.cfg) : undefined,
+      accessToken: cacheLogin ? this.token : "",
+      userId: cacheLogin ? this.userId : "",
       deviceId: this.deviceId,
     });
   }
@@ -619,7 +639,9 @@ export class JellyfinProvider implements MusicProvider {
   // --- Home sections ---
 
   async getLatestAlbums(limit = 12): Promise<Album[]> {
+    const cfg = this.cfg;
     await this.ensureAuth();
+    this.assertCurrent(cfg);
     const items = await this.request<JellyfinItem[]>(
       "get",
       `/Users/${this.userId}/Items/Latest`,

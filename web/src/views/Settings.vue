@@ -316,7 +316,7 @@
             <label>
               密码
               <span class="spotify-secret-hint" :class="{ set: jellyfinHasPassword }">
-                {{ jellyfinHasPassword ? '已设置' : '未设置' }}
+                {{ jellyfinHasPassword ? '原配置已保存' : '未设置' }}
               </span>
             </label>
             <input
@@ -324,16 +324,20 @@
               class="input"
               type="password"
               autocomplete="off"
-              placeholder="留空表示不修改已保存的密码"
+              placeholder="同一连接可留空，切换服务器或账号后请重新填写"
             />
           </div>
         </template>
         <template v-else>
           <div class="form-group">
+            <label>用户 ID</label>
+            <input v-model="jellyfinForm.userId" class="input" autocomplete="off" placeholder="该 Key 对应使用的 Jellyfin 用户 ID" />
+          </div>
+          <div class="form-group">
             <label>
               API Key
               <span class="spotify-secret-hint" :class="{ set: jellyfinHasApiKey }">
-                {{ jellyfinHasApiKey ? '已设置' : '未设置' }}
+                {{ jellyfinHasApiKey ? '原配置已保存' : '未设置' }}
               </span>
             </label>
             <input
@@ -341,12 +345,8 @@
               class="input"
               type="password"
               autocomplete="off"
-              placeholder="留空表示不修改已保存的 API Key"
+              placeholder="同一连接可留空，切换服务器或用户 ID 后请重新填写"
             />
-          </div>
-          <div class="form-group">
-            <label>用户 ID</label>
-            <input v-model="jellyfinForm.userId" class="input" autocomplete="off" placeholder="该 Key 对应使用的 Jellyfin 用户 ID" />
           </div>
         </template>
 
@@ -1417,6 +1417,7 @@
 
 <script setup lang="ts">
 import RoomControls from '../components/RoomControls.vue';
+import { useJellyfinForm } from '../composables/useJellyfinForm';
 import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import { Icon } from '@iconify/vue';
 import axios from 'axios';
@@ -1635,14 +1636,7 @@ async function saveDefaultSource() {
 }
 
 // --- Jellyfin connection (admin-configured; password/apiKey are write-only) ---
-const jellyfinForm = reactive({
-  serverUrl: '',
-  authMode: 'userpass' as 'userpass' | 'apikey',
-  username: '',
-  password: '',
-  apiKey: '',
-  userId: '',
-});
+const jellyfinForm = useJellyfinForm();
 const jellyfinHasPassword = ref(false);
 const jellyfinHasApiKey = ref(false);
 const jellyfinSaving = ref(false);
@@ -1721,7 +1715,7 @@ function applyJellyfinConfig(jf: any) {
   if (jf.authMode === 'userpass' || jf.authMode === 'apikey') jellyfinForm.authMode = jf.authMode;
   jellyfinForm.username = typeof jf.username === 'string' ? jf.username : '';
   jellyfinForm.userId = typeof jf.userId === 'string' ? jf.userId : '';
-  jellyfinForm.password = ''; // blank on load; blank on save = unchanged
+  jellyfinForm.password = '';
   jellyfinForm.apiKey = '';
   jellyfinHasPassword.value = Boolean(jf.hasPassword);
   jellyfinHasApiKey.value = Boolean(jf.hasApiKey);
@@ -1758,14 +1752,13 @@ async function saveJellyfin() {
     jellyfinMessageTone.value = 'warn';
     jellyfinMessage.value = err?.response?.status === 403
       ? '没有权限修改设置（需要 bot.manage）'
-      : '保存失败，请稍后重试';
+      : err?.response?.data?.error || '保存失败，请稍后重试';
   } finally {
     jellyfinSaving.value = false;
   }
 }
 
-// Round-trips /System/Info with the CURRENT form values (empty secret fields
-// fall back to the stored ones server-side), without touching saved config.
+// Probe the current form without touching the saved connection.
 async function testJellyfin() {
   jellyfinTesting.value = true;
   jellyfinMessage.value = '';
@@ -1782,7 +1775,7 @@ async function testJellyfin() {
     jellyfinMessageTone.value = 'warn';
     jellyfinMessage.value = err?.response?.status === 403
       ? '没有权限执行平台登录（需要 platform.auth）'
-      : '测试请求失败，请稍后重试';
+      : err?.response?.data?.error || '测试请求失败，请稍后重试';
   } finally {
     jellyfinTesting.value = false;
   }

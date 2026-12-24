@@ -8,7 +8,7 @@ import { YouTubeProvider } from "../../music/youtube.js";
 import type { CookieStore } from "../../music/auth.js";
 import type { Logger } from "../../logger.js";
 import type { BotConfig, JellyfinConfig } from "../../data/config.js";
-import { isProviderEnabled, mergeSubsonicConfig } from "../../data/config.js";
+import { isProviderEnabled, mergeSubsonicConfig, resolveJellyfinConfig } from "../../data/config.js";
 import type { SubsonicProvider } from "../../music/subsonic.js";
 import type { BotDatabase } from "../../data/database.js";
 import { requirePermission } from "../middleware/requirePermission.js";
@@ -179,8 +179,6 @@ export function createAuthRouter(
 
   // Jellyfin has no QR/cookie flow — the connection is admin-configured. This
   // round-trips /System/Info so Settings can verify form values BEFORE saving.
-  // Empty/missing credential fields fall back to the stored config, so a
-  // masked (not re-entered) password still tests the live setup.
   router.post("/jellyfin/test", requirePermission("platform.auth"), async (req, res) => {
     const testable = jellyfinProvider as
       | (MusicProvider & {
@@ -193,26 +191,16 @@ export function createAuthRouter(
       res.status(501).json({ error: "Jellyfin provider not available" });
       return;
     }
+    const candidate = resolveJellyfinConfig(config?.jellyfin, req.body ?? {});
+    if ("error" in candidate) {
+      res.status(400).json(candidate);
+      return;
+    }
     try {
-      const body = (req.body ?? {}) as Partial<JellyfinConfig>;
-      const stored = config?.jellyfin;
-      const str = (v: unknown, fallback: string) =>
-        typeof v === "string" && v.trim() !== "" ? v.trim() : fallback;
-      const candidate: JellyfinConfig = {
-        serverUrl: str(body.serverUrl, stored?.serverUrl ?? ""),
-        authMode:
-          body.authMode === "apikey" || body.authMode === "userpass"
-            ? body.authMode
-            : stored?.authMode ?? "userpass",
-        username: str(body.username, stored?.username ?? ""),
-        password: str(body.password, stored?.password ?? ""),
-        apiKey: str(body.apiKey, stored?.apiKey ?? ""),
-        userId: str(body.userId, stored?.userId ?? ""),
-      };
       res.json(await testable.testConnection(candidate));
-    } catch (err) {
-      logger.error({ err }, "Jellyfin test connection failed");
-      res.status(500).json({ error: (err as Error).message });
+    } catch {
+      logger.error("Jellyfin test connection failed");
+      res.status(500).json({ error: "Jellyfin 连接测试失败" });
     }
   });
 

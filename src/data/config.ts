@@ -38,6 +38,63 @@ export interface JellyfinConfig {
   userId: string;
 }
 
+function jellyfinBaseUrl(value: string): string {
+  const raw = value.trim();
+  if (!/^https?:\/\/[^/]/i.test(raw) || /[\\?#\u0000-\u001f]/.test(raw)) return "";
+  const url = URL.parse(raw);
+  if (!url || url.username || url.password) return "";
+  return url.href.replace(/\/+$/, "");
+}
+
+/** Non-secret identity shared by form merges, config files and cached logins. */
+export function jellyfinTarget(cfg: JellyfinConfig): string {
+  const base = jellyfinBaseUrl(cfg.serverUrl);
+  const account = cfg.authMode === "apikey" ? cfg.userId : cfg.username;
+  return base && account ? JSON.stringify([base, cfg.authMode, account]) : "";
+}
+
+export function normalizeJellyfinConfig(input: Partial<JellyfinConfig>): JellyfinConfig {
+  const str = (value: unknown) => typeof value === "string" ? value : "";
+  const authMode = input.authMode === "apikey" ? "apikey" : "userpass";
+  const serverUrl = jellyfinBaseUrl(str(input.serverUrl));
+  const username = str(input.username).trim();
+  const userId = str(input.userId).trim();
+  const valid = serverUrl && (input.authMode === undefined || input.authMode === authMode);
+  return {
+    serverUrl, authMode, username, userId,
+    password: valid && authMode === "userpass" && username ? str(input.password) : "",
+    apiKey: valid && authMode === "apikey" && userId ? str(input.apiKey).trim() : "",
+  };
+}
+
+/** Resolve a masked form without ever copying secrets to another connection. */
+export function resolveJellyfinConfig(
+  stored: JellyfinConfig | undefined, input: unknown,
+): JellyfinConfig | { error: string } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { error: "Jellyfin 配置格式无效" };
+  }
+  const patch = input as Partial<JellyfinConfig>;
+  const fields = ["serverUrl", "username", "userId", "password", "apiKey"] as const;
+  if (fields.some(k => k in patch && typeof patch[k] !== "string") ||
+      (patch.authMode !== undefined && patch.authMode !== "apikey" && patch.authMode !== "userpass")) {
+    return { error: "Jellyfin 连接字段或认证方式无效" };
+  }
+  const previous = normalizeJellyfinConfig(stored ?? {});
+  const next = normalizeJellyfinConfig({ ...previous, password: "", apiKey: "", ...patch });
+  if (!next.serverUrl) return { error: "请输入有效的 Jellyfin HTTP(S) 服务器地址，不能包含凭据、查询参数或片段" };
+  const key = next.authMode === "apikey";
+  if (!(key ? next.userId : next.username)) {
+    return { error: key ? "请填写 Jellyfin 用户 ID" : "请填写 Jellyfin 用户名" };
+  }
+  const secret = key ? "apiKey" : "password";
+  if (jellyfinTarget(next) === jellyfinTarget(previous)) next[secret] ||= previous[secret];
+  if (!next[secret]) {
+    return { error: key ? "请为当前 Jellyfin 连接重新填写 API Key" : "请为当前 Jellyfin 连接重新填写密码" };
+  }
+  return next;
+}
+
 export interface SubsonicConfig {
   serverUrl: string;
   username: string;
@@ -420,24 +477,14 @@ export function loadConfig(path: string): BotConfig {
         : defaults.spotify.bitrate,
     };
 
-    // Sanitize the jellyfin block on load, mirroring the spotify handling: a
-    // hand-edited/legacy config.json must never smuggle wrong shapes past the
-    // gate. Unknown/invalid sub-fields fall back to defaults.
-    const partialJf = (partial.jellyfin ?? {}) as Partial<JellyfinConfig>;
-    const jellyfin: JellyfinConfig = {
-      serverUrl:
-        typeof partialJf.serverUrl === "string"
-          ? partialJf.serverUrl.trim().replace(/\/+$/, "")
-          : defaults.jellyfin.serverUrl,
-      authMode:
-        partialJf.authMode === "apikey" ? "apikey" : defaults.jellyfin.authMode,
-      username:
-        typeof partialJf.username === "string" ? partialJf.username : defaults.jellyfin.username,
-      password:
-        typeof partialJf.password === "string" ? partialJf.password : defaults.jellyfin.password,
-      apiKey: typeof partialJf.apiKey === "string" ? partialJf.apiKey : defaults.jellyfin.apiKey,
-      userId: typeof partialJf.userId === "string" ? partialJf.userId : defaults.jellyfin.userId,
-    };
+    // Legacy/manual files specify the active secret directly. Once saved,
+    // editing only the target must not transfer that secret on restart.
+    const partialJf = (partial.jellyfin ?? {}) as Partial<JellyfinConfig> & { credentialTarget?: unknown };
+    const jellyfin = normalizeJellyfinConfig(partialJf);
+    if (partialJf.credentialTarget !== undefined && partialJf.credentialTarget !== jellyfinTarget(jellyfin)) {
+      jellyfin.password = "";
+      jellyfin.apiKey = "";
+    }
 
     const configuredSubsonic = mergeSubsonicConfig(defaults.subsonic, partial.subsonic ?? {});
     // enabledProviders → known providers only; a non-array falls back to the
@@ -542,7 +589,9 @@ export function loadConfig(path: string): BotConfig {
 
 export function saveConfig(path: string, config: BotConfig): void {
   mkdirSync(dirname(path), { recursive: true });
-  const json = JSON.stringify(config, null, 2);
+  const jellyfin = normalizeJellyfinConfig(config.jellyfin);
+  const credentialTarget = jellyfin.password || jellyfin.apiKey ? jellyfinTarget(jellyfin) : undefined;
+  const json = JSON.stringify({ ...config, jellyfin: { ...jellyfin, credentialTarget } }, null, 2);
 
   // Atomic write: serialize to a sibling temp file in the SAME directory, then
   // rename it onto the final path. rename is an atomic replace on POSIX and modern

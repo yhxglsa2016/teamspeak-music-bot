@@ -204,7 +204,9 @@ interface BotStatus {
 // 返回与 GET /settings 相同结构。凭据的设置状态通过 hasClientSecret / hasPassword / hasApiKey 返回。
 ```
 
-启用状态与 Jellyfin 一样由 `enabledProviders` 控制（`subsonic` 对象本身没有 `enabled` 字段）。启用前会校验服务器地址、用户名和密码齐全。保存或测试时，服务器地址和用户名保持一致即可留空密码以沿用原密码。
+**Jellyfin** 的保存和 `POST /api/auth/jellyfin/test` 使用相同规则。未传的地址、认证方式和账号字段沿用原配置。只有规范化后的 HTTP(S) 地址（含路径前缀）、`authMode` 和对应账号都相同，才可省略密码或 API Key，或传空字符串。切换连接时，`userpass` 需要 `username` 和新填的 `password`，`apikey` 需要 `userId` 和新填的 `apiKey`。保存仅保留当前模式的凭据。地址无效、认证方式无效或缺少必需字段时返回 HTTP 400 和 `{ error }`，不会发起连接测试或应用本次设置。详见 [Jellyfin 配置](SOURCES.md#jellyfin)。
+
+Subsonic 启用状态与 Jellyfin 一样由 `enabledProviders` 控制（`subsonic` 对象本身没有 `enabled` 字段）。启用前会校验服务器地址、用户名和密码齐全。保存或测试时，服务器地址和用户名保持一致即可留空密码以沿用原密码。
 
 Subsonic 默认关闭。只有具备 `bot.manage` 权限的用户能读取连接配置，响应中只包含 `serverUrl`、`username` 和 `hasPassword`。关闭音源或更换连接时，当前的 Subsonic 播放会停止，队列保留。
 
@@ -352,7 +354,7 @@ curl -X POST -H "X-API-Key: $KEY" -H "x-filename: theme.mp3" \
 | GET | `/status` | 非游客 | `platform` | `{ platform, loggedIn, nickname?, avatarUrl? }` |
 | POST | `/qrcode` | `platform.auth` | `{ platform }`(netease/qq/bilibili/kugou) | `{ qrUrl, qrImg?(base64 data URL), key }` |
 | GET | `/qrcode/status` | 非游客 | `key`、`platform` | `{ status: "waiting"|"scanned"|"confirmed"|"expired" }`;confirmed 自动持久化登录态 |
-| POST | `/jellyfin/test` | `platform.auth` | `{ serverUrl?, authMode?, username?, password?, apiKey?, userId? }`(空字段回退已存配置) | `{ ok, serverName?, version?, error? }` |
+| POST | `/jellyfin/test` | `platform.auth` | `{ serverUrl?, authMode?, username?, password?, apiKey?, userId? }`（仅同一连接可沿用已存凭据） | `{ ok, serverName?, version?, error? }`，配置无效时返回 400 `{ error }` |
 | POST | `/subsonic/test` | `bot.manage` | `{ serverUrl?, username?, password? }` | `{ ok, serverName?, version?, error? }` |
 | POST | `/sms/send` | `platform.auth` | `{ phone }`(网易手机号登录) | `{ success }` |
 | POST | `/sms/verify` | `platform.auth` | `{ phone, code }` | `{ success }` |

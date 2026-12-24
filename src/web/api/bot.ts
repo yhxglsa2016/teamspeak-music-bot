@@ -3,7 +3,7 @@ import { createRoomRouter } from "./room.js";
 import { readRoomSettings } from "../../data/room-settings.js";
 import type { BotManager } from "../../bot/manager.js";
 import type { BotConfig, GuestModeConfig, SpotifyConfig, JellyfinConfig, SubsonicConfig, GateableProvider } from "../../data/config.js";
-import { saveConfig, GATEABLE_PROVIDERS, isProviderEnabled, mergeSubsonicConfig, subsonicRestUrl } from "../../data/config.js";
+import { saveConfig, GATEABLE_PROVIDERS, isProviderEnabled, mergeSubsonicConfig, resolveJellyfinConfig, subsonicRestUrl } from "../../data/config.js";
 import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
 import type { AvatarStore } from "../../data/avatars.js";
@@ -161,11 +161,22 @@ export function createBotRouter(
       return;
     }
 
-    if (hasIdle) config.idleTimeoutMinutes = idleTimeoutMinutes;
-    if (hasAutoPause) config.autoPauseOnEmpty = autoPauseOnEmpty;
-    if (hasLocalAudioEnabled) config.localAudioEnabled = localAudioEnabled;
-    if (hasPlayUrlRetries) config.playUrlRetries = playUrlRetries;
-    if (hasPerUserMusicAccounts) config.perUserMusicAccounts = perUserMusicAccounts;
+    // A rejected Jellyfin update or failed atomic write must leave the
+    // entire settings request unapplied, including nested settings.
+    const changes: Partial<BotConfig> = {};
+    if (req.body.jellyfin !== undefined) {
+      const jellyfin = resolveJellyfinConfig(config.jellyfin, req.body.jellyfin);
+      if ("error" in jellyfin) {
+        res.status(400).json(jellyfin);
+        return;
+      }
+      changes.jellyfin = jellyfin;
+    }
+    if (hasIdle) changes.idleTimeoutMinutes = idleTimeoutMinutes;
+    if (hasAutoPause) changes.autoPauseOnEmpty = autoPauseOnEmpty;
+    if (hasLocalAudioEnabled) changes.localAudioEnabled = localAudioEnabled;
+    if (hasPlayUrlRetries) changes.playUrlRetries = playUrlRetries;
+    if (hasPerUserMusicAccounts) changes.perUserMusicAccounts = perUserMusicAccounts;
 
     // Voice ducking is a partial settings block. Merge only known, strictly
     // valid fields so malformed JSON cannot replace the object or inject NaN /
@@ -175,8 +186,9 @@ export function createBotRouter(
       typeof voiceDucking === "object" &&
       !Array.isArray(voiceDucking);
     if (hasVoiceDucking) {
+      changes.voiceDucking = { ...config.voiceDucking };
       if (typeof voiceDucking.enabled === "boolean") {
-        config.voiceDucking.enabled = voiceDucking.enabled;
+        changes.voiceDucking.enabled = voiceDucking.enabled;
       }
       if (
         typeof voiceDucking.volumePercent === "number" &&
@@ -184,7 +196,7 @@ export function createBotRouter(
         voiceDucking.volumePercent >= 0 &&
         voiceDucking.volumePercent <= 100
       ) {
-        config.voiceDucking.volumePercent = voiceDucking.volumePercent;
+        changes.voiceDucking.volumePercent = voiceDucking.volumePercent;
       }
     }
 
@@ -192,15 +204,16 @@ export function createBotRouter(
     // config by BotInstance / the saved-queues router, so no per-bot push needed;
     // only a literal boolean mutates the stored value (junk is ignored).
     if (typeof req.body.savedQueuesEnabled === "boolean") {
-      config.savedQueuesEnabled = req.body.savedQueuesEnabled;
+      changes.savedQueuesEnabled = req.body.savedQueuesEnabled;
     }
     if (typeof req.body.playKeepsQueue === "boolean") {
-      config.playKeepsQueue = req.body.playKeepsQueue;
+      changes.playKeepsQueue = req.body.playKeepsQueue;
     }
 
     const hasGuestMode = guestMode !== undefined && guestMode !== null && typeof guestMode === "object";
     if (hasGuestMode) {
-      const gm = config.guestMode;
+      const gm = structuredClone(config.guestMode);
+      changes.guestMode = gm;
       if (typeof guestMode.enabled === "boolean") gm.enabled = guestMode.enabled;
       if (guestMode.bots === "all") {
         gm.bots = "all";
@@ -217,7 +230,7 @@ export function createBotRouter(
     }
 
     if (Array.isArray(adminGroups)) {
-      config.adminGroups = adminGroups.filter(
+      changes.adminGroups = adminGroups.filter(
         (g: unknown): g is number =>
           typeof g === "number" && Number.isInteger(g) && g >= 0,
       );
@@ -230,7 +243,8 @@ export function createBotRouter(
     const VALID_BITRATES = [96, 160, 320];
     const sp = req.body?.spotify;
     if (sp && typeof sp === "object") {
-      const t = config.spotify;
+      const t = { ...config.spotify };
+      changes.spotify = t;
       if (typeof sp.enabled === "boolean") t.enabled = sp.enabled;
       if (typeof sp.backend === "string" && (VALID_BACKENDS as readonly string[]).includes(sp.backend)) {
         t.backend = sp.backend as SpotifyConfig["backend"];
@@ -246,22 +260,6 @@ export function createBotRouter(
       if (typeof sp.bitrate === "number" && VALID_BITRATES.includes(sp.bitrate)) {
         t.bitrate = sp.bitrate;
       }
-    }
-
-    // Partial-merge the jellyfin block (same contract as spotify): invalid
-    // sub-fields are ignored; password/apiKey are write-only and only stored
-    // when non-empty so a blank (masked) field never wipes them.
-    const jf = req.body?.jellyfin;
-    if (jf && typeof jf === "object") {
-      const t = config.jellyfin;
-      if (typeof jf.serverUrl === "string") {
-        t.serverUrl = jf.serverUrl.trim().replace(/\/+$/, "");
-      }
-      if (jf.authMode === "userpass" || jf.authMode === "apikey") t.authMode = jf.authMode;
-      if (typeof jf.username === "string") t.username = jf.username;
-      if (typeof jf.password === "string" && jf.password.length > 0) t.password = jf.password;
-      if (typeof jf.apiKey === "string" && jf.apiKey.length > 0) t.apiKey = jf.apiKey;
-      if (typeof jf.userId === "string") t.userId = jf.userId;
     }
 
     // enabledProviders: full replace, known providers only (mirrors loadConfig).
@@ -288,16 +286,26 @@ export function createBotRouter(
       defaultPlatform = dp as GateableProvider;
     }
 
-    const providerSettings = { enabledProviders, defaultPlatform, subsonic: subsonic ?? config.subsonic };
-    saveConfig(configPath, { ...config, ...providerSettings });
-    Object.assign(config, providerSettings);
+    changes.enabledProviders = enabledProviders;
+    changes.defaultPlatform = defaultPlatform;
+    if (subsonic) changes.subsonic = subsonic;
+    try {
+      saveConfig(configPath, { ...config, ...changes });
+    } catch {
+      logger.error("Failed to persist bot settings");
+      res.status(500).json({ error: "保存设置失败" });
+      return;
+    }
+    // Existing bot controllers retain a reference to this object.
+    if (changes.spotify) changes.spotify = Object.assign(config.spotify, changes.spotify);
+    Object.assign(config, changes);
     if (connectionChanged || wasSubsonicEnabled !== subsonicEnabled) {
       subsonicProvider?.configure(config.subsonic);
     }
 
     // Hot-apply the (possibly re-pointed) Jellyfin connection to the live
     // provider — a Settings save must work without a restart.
-    if (jf && typeof jf === "object") {
+    if (changes.jellyfin) {
       jellyfinProvider?.configure(config.jellyfin);
     }
 

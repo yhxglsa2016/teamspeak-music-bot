@@ -42,16 +42,48 @@ describe("auth router POST /jellyfin/test", () => {
     });
     const res = await request(app)
       .post("/api/auth/jellyfin/test")
-      .send({ serverUrl: "https://new.example.com", username: "bob", password: "" });
+      .send({ serverUrl: "https://old.example.com", username: "bob", password: "" });
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
     expect(testConnection).toHaveBeenCalledWith(
       expect.objectContaining({
-        serverUrl: "https://new.example.com",
+        serverUrl: "https://old.example.com",
         username: "bob",
         password: "stored-pw",
       }),
     );
+  });
+
+  it.each([
+    { serverUrl: "https://new.example.com" }, { serverUrl: "http://old.example.com" },
+    { serverUrl: "https://old.example.com/library" }, { username: "alice" },
+    { serverUrl: "https://old.example.com:8443" }, { username: "" }, { serverUrl: null },
+    { serverUrl: "file:///tmp", password: "fresh" },
+    { serverUrl: "https://old.example.com/#frag", password: "fresh" },
+    { serverUrl: "https://old.example.com@other.example.com", password: "fresh" },
+    { serverUrl: "https://old.example.com?api_key=MARKER", password: "fresh" },
+    { authMode: "apikey", userId: "u2" }, { authMode: "invalid" },
+  ])("rejects an unsafe probe before contacting the provider: %j", async patch => {
+    const { app, testConnection } = mount({
+      serverUrl: "https://old.example.com", username: "bob", password: "MARKER", apiKey: "MARKER",
+    });
+    const res = await request(app).post("/api/auth/jellyfin/test").send(patch);
+    expect(res.status).toBe(400);
+    expect(res.text).not.toContain("MARKER");
+    expect(testConnection).not.toHaveBeenCalled();
+  });
+
+  it("binds a saved key to the normalized base and user ID", async () => {
+    const { app, testConnection } = mount({
+      serverUrl: "https://old.example.com/library", authMode: "apikey", userId: "u1", apiKey: "MARKER",
+    });
+    for (const patch of [{ userId: "u2" }, { serverUrl: "https://new.example.com" }]) {
+      await request(app).post("/api/auth/jellyfin/test").send(patch).expect(400);
+    }
+    await request(app).post("/api/auth/jellyfin/test").send({
+      serverUrl: "https://OLD.example.com:443/library/", apiKey: "",
+    }).expect(200);
+    expect(testConnection).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ apiKey: "MARKER" }));
   });
 
   it("passes freshly entered credentials through", async () => {
@@ -65,6 +97,16 @@ describe("auth router POST /jellyfin/test", () => {
     expect(testConnection).toHaveBeenCalledWith(
       expect.objectContaining({ authMode: "apikey", apiKey: "key123", userId: "u1" }),
     );
+  });
+
+  it("uses only the new password verbatim when switching targets", async () => {
+    const { app, testConnection } = mount({
+      serverUrl: "https://old.test", authMode: "apikey", userId: "old", apiKey: "OLD",
+    });
+    await request(app).post("/api/auth/jellyfin/test").send({
+      serverUrl: "https://new.test", authMode: "userpass", username: "alice", password: " fresh ",
+    }).expect(200);
+    expect(testConnection).toHaveBeenCalledWith(expect.objectContaining({ password: " fresh ", apiKey: "" }));
   });
 
   it("is 403 for a member lacking platform.auth", async () => {

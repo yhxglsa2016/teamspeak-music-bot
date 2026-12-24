@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it, expect, vi } from "vitest";
 import {
   ticksToSeconds,
@@ -150,6 +153,54 @@ describe("Jellyfin mapping helpers", () => {
 });
 
 describe("JellyfinProvider", () => {
+  it("ignores legacy credentials on restart and isolates superseded logins", async () => {
+    const config = cfg({ authMode: "userpass", username: "bob", password: "pw", apiKey: "", userId: "" });
+    const { p, request } = mockProvider(config);
+    const persisted: string[] = [];
+    p.setPersist(value => persisted.push(value));
+    p.setCookie(JSON.stringify({ accessToken: "LEGACY", userId: "u", deviceId: "device" }));
+    expect(JSON.parse(persisted[0])).toMatchObject({ deviceId: "device", accessToken: "", userId: "" });
+    let finish!: (response: unknown) => void;
+    const old = new Promise(resolve => { finish = resolve; });
+    const post = vi.fn().mockReturnValueOnce(old)
+      .mockResolvedValue({ data: { AccessToken: "NEW", User: { Id: "u2" } } });
+    (p as any).api.post = post;
+    const pending = p.getPlaylistSongs("pl1").catch(() => null);
+    p.configure({ ...config, serverUrl: "https://other.test", username: "alice", password: "fresh" });
+    const current = p.getPlaylistSongs("pl1");
+    finish({ data: { AccessToken: "OLD", User: { Id: "u1" } } });
+    await Promise.all([pending, current]);
+    await p.getPlaylistSongs("pl2");
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(2);
+    for (const [req] of request.mock.calls) {
+      expect(req.url).toMatch(/^https:\/\/other.test\//);
+      expect(req.headers["X-Emby-Token"]).toBe("NEW");
+    }
+    expect(p.getCookie()).not.toMatch(/OLD|LEGACY/);
+    expect(persisted.join("")).not.toMatch(/OLD|LEGACY/);
+    expect(JSON.parse(p.getCookie()).accessToken).toBe("NEW");
+  });
+
+  it("does not retry a late 401 or revoke the new connection's token", async () => {
+    const config = cfg({ authMode: "userpass", username: "bob", password: "pw", apiKey: "", userId: "" });
+    const { p, request } = mockProvider(config);
+    const post = (p as any).api.post;
+    post.mockResolvedValueOnce({ data: { AccessToken: "OLD", User: { Id: "u1" } } })
+      .mockResolvedValue({ data: { AccessToken: "NEW", User: { Id: "u2" } } });
+    let fail!: (error: unknown) => void;
+    request.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const pending = p.getPlaylistSongs("old");
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    p.configure({ ...config, username: "alice", password: "fresh" });
+    await p.getPlaylistSongs("new");
+    fail({ response: { status: 401 } });
+    await expect(pending).rejects.toThrow("连接已更改");
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(p.getCookie()).accessToken).toBe("NEW");
+  });
+
   it("quality: defaults to direct, ignores foreign (NetEase) values", () => {
     const p = new JellyfinProvider();
     expect(p.getQuality()).toBe("direct");
@@ -240,12 +291,66 @@ describe("JellyfinProvider", () => {
     expect(request).toHaveBeenCalledTimes(2); // original + exactly one retry
   });
 
-  it("setCookie/getCookie round-trip restores token, userId and deviceId", () => {
-    const p = new JellyfinProvider();
-    p.setCookie(JSON.stringify({ accessToken: "T", userId: "U", deviceId: "D" }));
-    expect(JSON.parse(p.getCookie())).toEqual({ accessToken: "T", userId: "U", deviceId: "D" });
-    p.setCookie("not json"); // junk must not corrupt state
-    expect(JSON.parse(p.getCookie())).toEqual({ accessToken: "T", userId: "U", deviceId: "D" });
+  it("restores only a complete token for the same normalized userpass connection", async () => {
+    const config = cfg({ authMode: "userpass", username: "bob", password: "SECRET", apiKey: "", userId: "" });
+    const { p } = mockProvider(config);
+    (p as any).api.post.mockResolvedValue({ data: { AccessToken: "TOKEN", User: { Id: "U" } } });
+    await p.getPlaylistSongs("pl");
+    const cookie = p.getCookie();
+    expect(cookie).not.toContain("SECRET");
+    const { p: restored, request } = mockProvider({ ...config, serverUrl: "https://JF.example.com:443/" });
+    restored.setCookie(cookie);
+    restored.setCookie("not json");
+    await restored.getPlaylistSongs("pl");
+    expect(request.mock.calls[0][0].headers["X-Emby-Token"]).toBe("TOKEN");
+    expect(restored.getCookie()).toEqual(cookie);
+    for (const patch of [{ username: "alice" }, { serverUrl: "https://other.test" }, cfg()]) {
+      const { p: changed } = mockProvider({ ...config, ...patch });
+      changed.setCookie(cookie);
+      expect(JSON.parse(changed.getCookie())).toMatchObject({
+        accessToken: "", userId: "", deviceId: JSON.parse(cookie).deviceId,
+      });
+    }
+    const { p: incomplete } = mockProvider(config);
+    incomplete.setCookie(JSON.stringify({ ...JSON.parse(cookie), userId: "" }));
+    expect(incomplete.getCookie()).not.toContain("TOKEN");
+  });
+
+  it("clears persisted tokens immediately on rotation and never caches an API key", async () => {
+    const config = cfg({ authMode: "userpass", username: "bob", password: "pw", apiKey: "", userId: "" });
+    const { p } = mockProvider(config);
+    const save = vi.fn();
+    p.setPersist(save);
+    (p as any).api.post.mockResolvedValue({ data: { AccessToken: "TOKEN", User: { Id: "U" } } });
+    await p.getPlaylistSongs("pl");
+    p.configure({ ...config, password: "new" });
+    expect(JSON.parse(save.mock.lastCall![0]).accessToken).toBe("");
+    p.configure(cfg());
+    await p.getPlaylistSongs("pl");
+    expect(p.getCookie()).not.toContain("KEY");
+  });
+
+  it("does not forward login bodies or authenticated headers through HTTP redirects", async () => {
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      paths.push(req.url!);
+      if (req.url === "/other") res.end("{}");
+      else res.writeHead(307, { Location: "/other" }).end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const serverUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/base`;
+      const p = new JellyfinProvider();
+      (p as any).api.defaults.proxy = false;
+      p.configure(cfg({ serverUrl, authMode: "userpass", username: "bob", password: "pw" }));
+      expect((await p.testConnection()).error).toContain("307");
+      p.configure(cfg({ serverUrl }));
+      expect((await p.testConnection()).error).toContain("307");
+      expect(paths).toEqual(["/base/Users/AuthenticateByName", "/base/System/Info"]);
+    } finally {
+      server.close();
+    }
   });
 
   it("getLyrics: 404 means no lyrics (empty), other errors surface", async () => {

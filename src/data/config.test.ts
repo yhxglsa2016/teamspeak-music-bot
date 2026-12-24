@@ -72,6 +72,29 @@ describe("config", () => {
     expect(config).toEqual(getDefaultConfig());
   });
 
+  it.each(["userpass", "apikey"] as const)("binds saved Jellyfin %s credentials across restarts", authMode => {
+    const path = join(makeTmpDir(), "config.json");
+    const jellyfin = {
+      serverUrl: "https://JF.test:443/base/", authMode, username: "bob", userId: "u",
+      password: " pw ", apiKey: "key",
+    };
+    writeFileSync(path, JSON.stringify({ jellyfin }));
+    const config = loadConfig(path);
+    expect(config.jellyfin).toMatchObject({
+      serverUrl: "https://jf.test/base",
+      password: authMode === "userpass" ? " pw " : "",
+      apiKey: authMode === "apikey" ? "key" : "",
+    });
+    saveConfig(path, config);
+    expect(loadConfig(path).jellyfin).toEqual(config.jellyfin);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    const account = authMode === "userpass" ? { username: "alice" } : { userId: "v" };
+    for (const patch of [account, { serverUrl: "https://jf.test/other" }, { serverUrl: "https://other.test" }]) {
+      writeFileSync(path, JSON.stringify({ jellyfin: { ...saved.jellyfin, ...patch } }));
+      expect(loadConfig(path).jellyfin).toMatchObject({ password: "", apiKey: "" });
+    }
+  });
+
   it("defaults voice ducking to disabled at 30 percent", () => {
     expect(getDefaultConfig().voiceDucking).toEqual({
       enabled: false,

@@ -85,12 +85,12 @@
       </template>
       <template v-else>
         <div class="form-group">
-          <label>API Key</label>
-          <input v-model="jellyfin.apiKey" type="password" placeholder="Jellyfin API Key" class="input" />
-        </div>
-        <div class="form-group">
           <label>用户 ID</label>
           <input v-model="jellyfin.userId" placeholder="该 Key 使用的用户 ID" class="input" />
+        </div>
+        <div class="form-group">
+          <label>API Key</label>
+          <input v-model="jellyfin.apiKey" type="password" placeholder="Jellyfin API Key" class="input" />
         </div>
       </template>
       <p v-if="jellyfinTestMessage" class="test-message" :class="{ ok: jellyfinTestOk }">{{ jellyfinTestMessage }}</p>
@@ -115,7 +115,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive } from 'vue';
+import { ref } from 'vue';
+import { useJellyfinForm } from '../composables/useJellyfinForm';
 import axios from 'axios';
 
 const currentStep = ref(0);
@@ -132,14 +133,7 @@ const channelId = ref('');
 
 // Jellyfin — optional self-hosted music source. Skipping leaves it
 // configurable later in Settings; saving here also enables it.
-const jellyfin = reactive({
-  serverUrl: '',
-  authMode: 'userpass' as 'userpass' | 'apikey',
-  username: '',
-  password: '',
-  apiKey: '',
-  userId: '',
-});
+const jellyfin = useJellyfinForm();
 const jellyfinTesting = ref(false);
 const jellyfinSaving = ref(false);
 const jellyfinTestOk = ref(false);
@@ -171,9 +165,9 @@ async function testJellyfin() {
     jellyfinTestMessage.value = res.data?.ok
       ? `连接成功：${res.data.serverName ?? 'Jellyfin'} ${res.data.version ?? ''}`
       : `连接失败：${res.data?.error ?? '未知错误'}`;
-  } catch {
+  } catch (err) {
     jellyfinTestOk.value = false;
-    jellyfinTestMessage.value = '测试请求失败，请检查地址后重试';
+    jellyfinTestMessage.value = (axios.isAxiosError(err) && err.response?.data?.error) || '测试请求失败，请检查地址后重试';
   } finally {
     jellyfinTesting.value = false;
   }
@@ -196,9 +190,9 @@ async function saveJellyfinAndNext() {
     }
     await axios.post('/api/bot/settings', payload);
     currentStep.value = 3;
-  } catch {
+  } catch (err) {
     jellyfinTestOk.value = false;
-    jellyfinTestMessage.value = '保存失败，请稍后在「设置」中重试';
+    jellyfinTestMessage.value = (axios.isAxiosError(err) && err.response?.data?.error) || '保存失败，请稍后在「设置」中重试';
   } finally {
     jellyfinSaving.value = false;
   }

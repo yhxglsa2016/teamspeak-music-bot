@@ -3,7 +3,7 @@ import express from "express";
 import cookieParser from "cookie-parser";
 import request from "supertest";
 import pino from "pino";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDatabase, type BotDatabase } from "../../data/database.js";
@@ -774,8 +774,47 @@ describe("bot router /settings jellyfin block + enabledProviders", () => {
     expect(res.body.enabledProviders).toEqual(["netease", "qq", "bilibili", "youtube", "kugou"]);
   });
 
+  it.each([{ serverUrl: "https://other.test" }, { userId: "new" }, { authMode: "userpass", username: "bob" }])(
+    "rejects unbound credentials without mutating any settings: %j", async jellyfin => {
+      Object.assign(config.jellyfin, { serverUrl: "https://jf.test", authMode: "apikey", userId: "old", apiKey: "MARKER" });
+      const before = structuredClone(config);
+      const res = await request(mountBot()).post("/api/bot/settings").send({
+        jellyfin, enabledProviders: ["jellyfin"], idleTimeoutMinutes: 123,
+      });
+      expect(res.status).toBe(400);
+      expect(res.text).not.toContain("MARKER");
+      expect(config).toEqual(before);
+      expect(configureCalls).toEqual([]);
+      expect(() => readFileSync(configPath)).toThrow();
+    });
+
+  it("keeps only the newly entered active secret on a mode change", async () => {
+    Object.assign(config.jellyfin, { serverUrl: "https://jf.test", username: "bob", password: "OLD_MARKER" });
+    const res = await request(mountBot()).post("/api/bot/settings").send({
+      jellyfin: { authMode: "apikey", userId: "u2", apiKey: "NEW_MARKER" },
+    }).expect(200);
+    expect(res.text).not.toContain("MARKER");
+    expect(configureCalls[0]).toMatchObject({ apiKey: "NEW_MARKER", password: "" });
+    expect(readFileSync(configPath, "utf8")).not.toContain("OLD_MARKER");
+  });
+
+  it("does not apply any part of a Jellyfin settings update if the atomic write fails", async () => {
+    configPath = join(tmpDir, "config.json", "nested.json");
+    // Use a regular file as the parent so the write fails inside the temp directory.
+    writeFileSync(join(tmpDir, "config.json"), "unchanged");
+    const before = structuredClone(config);
+    await request(mountBot()).post("/api/bot/settings").send({
+      jellyfin: { serverUrl: "https://jf.test", username: "bob", password: "fresh" },
+      enabledProviders: ["jellyfin"], idleTimeoutMinutes: 23, voiceDucking: { enabled: true },
+      spotify: { deviceName: "new" }, guestMode: { enabled: true },
+    }).expect(500);
+    expect(readFileSync(join(tmpDir, "config.json"), "utf8")).toBe("unchanged");
+    expect(config).toEqual(before);
+    expect(configureCalls).toEqual([]);
+  });
+
   it("POST /settings merges jellyfin, keeps stored secrets on blank, hot-configures", async () => {
-    config.jellyfin.password = "stored-pw";
+    Object.assign(config.jellyfin, { serverUrl: "https://jf.example.com", username: "bob", password: "stored-pw" });
     const app = mountBot();
     const res = await request(app).post("/api/bot/settings").send({
       jellyfin: { serverUrl: "https://jf.example.com///", username: "bob", password: "" },

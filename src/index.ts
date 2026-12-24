@@ -103,16 +103,14 @@ async function main() {
   const kugouCookie = cookieStore.load("kugou");
   if (kugouCookie) kugouProvider.setCookie(kugouCookie);
 
-  // Jellyfin: admin-configured connection (no QR). The persisted blob carries
-  // AccessToken + User.Id + DeviceId and lives alongside the other platform
-  // cookies; a Jellyfin server that is unreachable at boot must not block
-  // startup — the provider authenticates lazily on first use.
+  // Configure before restoring the bound login. Wire persistence first so
+  // legacy/mismatched tokens are discarded even before the next lazy login.
   const jellyfinProvider = new JellyfinProvider(logger);
   const subsonicProvider = new SubsonicProvider(config.subsonic, logger);
   jellyfinProvider.configure(config.jellyfin);
+  jellyfinProvider.setPersist((serialized) => cookieStore.save("jellyfin", serialized));
   const jellyfinAuth = cookieStore.load("jellyfin");
   if (jellyfinAuth) jellyfinProvider.setCookie(jellyfinAuth);
-  jellyfinProvider.setPersist((serialized) => cookieStore.save("jellyfin", serialized));
 
   // Restore the persisted per-provider audio quality (#125) onto the shared,
   // process-wide providers so a restart keeps the user's choice. setQuality()
